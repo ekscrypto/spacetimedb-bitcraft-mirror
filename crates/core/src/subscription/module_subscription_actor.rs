@@ -14,7 +14,7 @@ use crate::client::messages::{
 use crate::client::{ClientActorId, ClientConnectionSender, Protocol, WsVersion};
 use crate::db::relational_db::{MutTx, RelationalDB, Tx};
 use crate::error::DBError;
-use crate::estimation::{check_row_limit, estimate_rows_scanned};
+use crate::estimation::{check_index_requirement, check_row_limit, estimate_rows_scanned};
 use crate::host::module_host::{DatabaseUpdate, EventStatus, ModuleEvent, RefInstance, WasmInstance};
 use crate::host::{self, ModuleHost};
 use crate::subscription::query::is_subscribe_to_all_tables;
@@ -33,6 +33,7 @@ use spacetimedb_datastore::db_metrics::DB_METRICS;
 use spacetimedb_datastore::execution_context::{Workload, WorkloadType};
 use spacetimedb_datastore::locking_tx_datastore::datastore::TxMetrics;
 use spacetimedb_datastore::locking_tx_datastore::{MutTxId, TxId, ViewCallInfo};
+use spacetimedb_datastore::system_tables::StVarName;
 use spacetimedb_datastore::traits::{IsolationLevel, TxData};
 use spacetimedb_durability::TxOffset;
 use spacetimedb_execution::ExecutionParams;
@@ -551,6 +552,26 @@ impl ModuleSubscriptions {
         Ok((update, metrics))
     }
 
+    fn check_subscription_index_requirement(
+        &self,
+        queries: &[Arc<Plan>],
+        tx: &MutTx,
+        auth: &AuthCtx,
+    ) -> Result<(), DBError> {
+        check_index_requirement(
+            &self.relational_db,
+            tx,
+            auth,
+            StVarName::SubscriptionRequireIndex,
+            || {
+                queries
+                    .iter()
+                    .flat_map(|q| q.plans_fragments())
+                    .any(|plan| plan.requires_unindexed_scan())
+            },
+        )
+    }
+
     fn check_new_query_row_limit(
         &self,
         queries: &[Arc<Plan>],
@@ -721,6 +742,11 @@ impl ModuleSubscriptions {
             return Ok((None, false));
         }
 
+        return_on_err_with_sql_bool!(
+            self.check_subscription_index_requirement(std::slice::from_ref(&query), &mut_tx, &auth),
+            query.sql(),
+            send_err_msg
+        );
         let mut_tx = ScopeGuard::<MutTxId, _>::into_inner(mut_tx);
 
         let (mut tx, tx_offset, trapped) =
@@ -1158,6 +1184,10 @@ impl ModuleSubscriptions {
         // How many queries in this subscription are not cached?
         metrics.num_new_queries_subscribed.inc_by(new_queries);
 
+        drop(guard);
+        // Check all requested plans before registration deduplicates queries
+        // the client already has. A cached plan can predate the current setting.
+        self.check_subscription_index_requirement(&plans, &mut_tx, &auth)?;
         Ok(CompiledQueryBatch {
             queries: plans,
             physical_plans,
@@ -2346,6 +2376,63 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn require_index_rechecks_cached_subscriptions() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        db.create_table_for_test("t", &[("k", AlgebraicType::U8), ("v", AlgebraicType::U8)], &[0.into()])?;
+        let owner = AuthCtx::new(db.owner_identity(), db.owner_identity());
+        let client = client_id_from_u8(7);
+        let auth = AuthCtx::new(db.owner_identity(), client.identity);
+        let (sender, mut rx) = client_connection(client, &db);
+        let mut request = 0;
+        let scan = "select * from t where v = 5";
+
+        // The one-off policy is independent. Keep this subscription active
+        // so the next request resolves to the same cached plan.
+        for (setting, reject) in [
+            ("one_off_query_require_index", false),
+            ("subscription_require_index", true),
+        ] {
+            run(
+                db.clone(),
+                format!("SET {setting} = TRUE"),
+                owner.clone(),
+                None,
+                None,
+                &mut vec![],
+            )
+            .await?;
+            subscribe_multi(&subs, auth.clone(), &[scan], sender.clone(), &mut request).await?;
+            let Some(OutboundMessage::V1(SerializableMessage::Subscription(reply))) = rx.recv().await else {
+                panic!("missing subscription reply");
+            };
+            match reply.result {
+                SubscriptionResult::Error(err) if reject => assert!(err.message.contains(setting), "{}", err.message),
+                SubscriptionResult::SubscribeMulti(_) if !reject => (),
+                other => panic!("unexpected subscription result: {other:?}"),
+            }
+        }
+        subscribe_multi(
+            &subs,
+            auth,
+            &["select * from t", "select * from t where k = 5"],
+            sender,
+            &mut request,
+        )
+        .await?;
+        assert_matches!(
+            rx.recv().await,
+            Some(OutboundMessage::V1(SerializableMessage::Subscription(
+                SubscriptionMessage {
+                    result: SubscriptionResult::SubscribeMulti(_),
+                    ..
+                }
+            )))
+        );
+        Ok(())
     }
 
     #[tokio::test]

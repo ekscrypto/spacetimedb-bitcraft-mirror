@@ -346,6 +346,34 @@ Returns the value of a system variable.
   SET row_limit = 10000
   ```
 
+- `one_off_query_require_index` applies to WebSocket one-off queries.
+- `subscription_require_index` applies when a client requests a subscription, including one with a cached plan.
+
+  These Boolean settings are independent and off by default. For example, to enable both:
+
+  ```sql
+  SET one_off_query_require_index = TRUE;
+  SET subscription_require_index = TRUE;
+  ```
+
+  The index requirement permits a plain scan of one table, such as
+  `SELECT * FROM location_state`. Scan limits do not change its index eligibility.
+  The WebSocket query and subscription SQL grammar still does not accept a
+  `LIMIT` clause. A filter such as `WHERE chunk_index = 5` is allowed if the optimized plan uses an
+  index, and rejected if it must filter a full table scan. An indexed join may
+  read its driving table once and probe the other table by index for each row.
+  This remains true with an indexed `WHERE` condition. Additional predicates can
+  be evaluated on rows found by an index.
+
+  These settings do not cap the number of rows read or returned; `row_limit`
+  still applies independently. Callers exempt from `row_limit` are also exempt
+  from these checks. Existing subscriptions continue running. To restore the
+  default for one endpoint, delete its setting, for example:
+
+  ```sql
+  DELETE FROM st_var WHERE name = 'subscription_require_index';
+  ```
+
 ## Data types
 
 The set of data types that SpacetimeDB supports is defined by SATS,

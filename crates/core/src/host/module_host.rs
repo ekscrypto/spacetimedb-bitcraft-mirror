@@ -10,7 +10,7 @@ use crate::database_logger::{DatabaseLogger, LogLevel, Record};
 use crate::db::relational_db::{RelationalDB, Tx};
 use crate::db::sql::ast::SchemaViewer;
 use crate::error::DBError;
-use crate::estimation::{check_row_limit, estimate_rows_scanned};
+use crate::estimation::{check_index_requirement, check_row_limit, estimate_rows_scanned};
 use crate::hash::Hash;
 use crate::host::host_controller::{CallProcedureReturn, ProcedureCallResult};
 use crate::host::one_off_gate::{OneOffRecordInput, ScanLimitExceeded};
@@ -51,6 +51,7 @@ use spacetimedb_data_structures::map::{HashCollectionExt as _, HashSet};
 use spacetimedb_datastore::error::DatastoreError;
 use spacetimedb_datastore::execution_context::{Workload, WorkloadType};
 use spacetimedb_datastore::locking_tx_datastore::{MutTxId, ViewCallInfo, ViewInstanceArgs};
+use spacetimedb_datastore::system_tables::StVarName;
 use spacetimedb_datastore::traits::{IsolationLevel, Program, TxData};
 pub use spacetimedb_durability::{DurabilityExited, DurableOffset};
 use spacetimedb_engine::sql::rls::RowLevelExpr;
@@ -3820,6 +3821,9 @@ impl ModuleHost {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        check_index_requirement(db, tx, auth, StVarName::OneOffQueryRequireIndex, || {
+            optimized.iter().any(|plan| plan.requires_unindexed_scan())
+        })?;
         check_row_limit(
             &optimized,
             db,
@@ -4131,6 +4135,42 @@ mod tests {
         let client_id = ClientActorId::for_test(Identity::ZERO);
         let (sender, receiver) = ClientConnectionSender::dummy_with_channel(client_id, v2_client_config(), db.clone());
         (Arc::new(sender), receiver)
+    }
+
+    #[test]
+    fn require_index_one_off_admission() -> anyhow::Result<()> {
+        use crate::db::relational_db::tests_utils::with_read_only;
+        use crate::sql::execute::tests::run_for_testing;
+        use crate::subscription::row_list_builder_pool::BsatnRowListBuilderPool;
+
+        let TestDB { db, .. } = TestDB::in_memory()?;
+        db.create_table_for_test("t", &[("k", AlgebraicType::U8), ("v", AlgebraicType::U8)], &[0.into()])?;
+        let owner = db.owner_identity();
+        let external = AuthCtx::new(owner, Identity::from_claims("issuer", "client"));
+        let pool = BsatnRowListBuilderPool::new();
+        let query = |auth: &AuthCtx, sql: &str| {
+            with_read_only(&db, |tx| {
+                ModuleHost::execute_one_off_query::<ws_v1::BsatnFormat, _>(&db, tx, auth, sql, None, &pool, |_, _| ())
+            })
+        };
+        let scan = "SELECT * FROM t WHERE v = 5";
+        query(&external, scan)?;
+        run_for_testing(&db, "SET subscription_require_index = TRUE")?;
+        query(&external, scan)?;
+        assert!(run_for_testing(&db, "SET one_off_query_require_index = 1").is_err());
+        run_for_testing(&db, "SET one_off_query_require_index = TRUE")?;
+        assert_eq!(run_for_testing(&db, "SHOW one_off_query_require_index")?.len(), 1);
+        assert!(query(&external, scan)
+            .unwrap_err()
+            .to_string()
+            .contains("one_off_query_require_index"));
+        query(&external, "SELECT * FROM t")?;
+        query(&external, "SELECT * FROM t WHERE k = 5")?;
+        query(&AuthCtx::new(owner, owner), scan)?;
+        run_for_testing(&db, "DELETE FROM st_var WHERE name = 'one_off_query_require_index'")?;
+        run_for_testing(&db, "SET one_off_query_require_index = FALSE")?;
+        query(&external, scan)?;
+        Ok(())
     }
 
     #[test]

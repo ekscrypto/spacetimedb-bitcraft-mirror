@@ -1,5 +1,63 @@
 use derive_more::From;
-use spacetimedb_sats::{AlgebraicValue, SpacetimeType, SumValue};
+use spacetimedb_sats::de::Error as _;
+use spacetimedb_sats::{
+    impl_deserialize, impl_serialize, impl_st, AlgebraicType, AlgebraicValue, SpacetimeType, SumValue,
+};
+
+pub const ST_VARNAME_ROW_LIMIT: &str = "row_limit";
+const ONE_OFF_QUERY_REQUIRE_INDEX: &str = "one_off_query_require_index";
+const SUBSCRIPTION_REQUIRE_INDEX: &str = "subscription_require_index";
+
+/// Names are stored as strings in `st_var` and used as identifiers in SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StVarName {
+    RowLimit,
+    OneOffQueryRequireIndex,
+    SubscriptionRequireIndex,
+}
+
+impl StVarName {
+    pub fn type_of(&self) -> AlgebraicType {
+        match self {
+            Self::RowLimit => AlgebraicType::U64,
+            Self::OneOffQueryRequireIndex | Self::SubscriptionRequireIndex => AlgebraicType::Bool,
+        }
+    }
+}
+
+impl From<StVarName> for &'static str {
+    fn from(value: StVarName) -> Self {
+        match value {
+            StVarName::RowLimit => ST_VARNAME_ROW_LIMIT,
+            StVarName::OneOffQueryRequireIndex => ONE_OFF_QUERY_REQUIRE_INDEX,
+            StVarName::SubscriptionRequireIndex => SUBSCRIPTION_REQUIRE_INDEX,
+        }
+    }
+}
+
+impl From<StVarName> for AlgebraicValue {
+    fn from(value: StVarName) -> Self {
+        let name: &'static str = value.into();
+        AlgebraicValue::String(name.into())
+    }
+}
+
+impl std::str::FromStr for StVarName {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            ST_VARNAME_ROW_LIMIT => Ok(Self::RowLimit),
+            ONE_OFF_QUERY_REQUIRE_INDEX => Ok(Self::OneOffQueryRequireIndex),
+            SUBSCRIPTION_REQUIRE_INDEX => Ok(Self::SubscriptionRequireIndex),
+            _ => Err(anyhow::anyhow!("Invalid system variable {s}")),
+        }
+    }
+}
+
+impl_st!([] StVarName, AlgebraicType::String);
+impl_serialize!([] StVarName, (self, ser) => ser.serialize_str(<&'static str>::from(*self)));
+impl_deserialize!([] StVarName, de => <&str>::deserialize(de)?.parse().map_err(D::Error::custom));
 
 /// The value of a system variable in `st_var`.
 /// Defined here because it is used in both the datastore and query.

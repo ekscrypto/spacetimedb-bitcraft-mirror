@@ -1122,6 +1122,27 @@ impl PhysicalPlan {
         }
     }
 
+    /// Plain snapshots may scan their table, with or without a row limit.
+    /// An index join may also enumerate its driving input once; its lookup
+    /// input is probed by index per row.
+    pub fn requires_unindexed_scan(&self) -> bool {
+        if let Self::TableScan(scan, _) = self {
+            return scan.delta.is_some();
+        }
+        fn disallowed(plan: &PhysicalPlan, index_join_driver: bool) -> bool {
+            match plan {
+                PhysicalPlan::IxScan(..) => false,
+                PhysicalPlan::TableScan(..) => !index_join_driver,
+                PhysicalPlan::Filter(input, _) => disallowed(input, index_join_driver),
+                PhysicalPlan::IxJoin(join, _) => disallowed(&join.lhs, true),
+                // A lookup elsewhere in the plan doesn't excuse a separate
+                // sequential scan on an unindexed join input.
+                PhysicalPlan::HashJoin(..) | PhysicalPlan::NLJoin(..) => plan.has_table_scan(None),
+            }
+        }
+        disallowed(self, false)
+    }
+
     /// Does this plan scan a table with optional label?
     pub fn has_table_scan(&self, label: Option<&Label>) -> bool {
         self.any(&|plan| match plan {
@@ -1812,6 +1833,67 @@ mod tests {
             }
             proj => panic!("unexpected project: {proj:#?}"),
         };
+    }
+
+    #[test]
+    fn require_index_admits_index_join_drivers_and_indexed_filters() {
+        let mut db = SchemaViewer {
+            schemas: vec![Arc::new(schema(
+                TableId(1),
+                "location_state",
+                &[
+                    ("entity_id", AlgebraicType::U64),
+                    ("chunk_index", AlgebraicType::U64),
+                    ("dimension", AlgebraicType::U64),
+                ],
+                &[&[0], &[1]],
+                &[&[0]],
+                Some(0),
+            ))],
+        };
+        let tables = ["building_state", "portal_state", "claim_tile_state"];
+        for (i, table) in tables.iter().enumerate() {
+            db.schemas.push(Arc::new(schema(
+                TableId(i as u32 + 2),
+                table,
+                &[("entity_id", AlgebraicType::U64), ("dimension", AlgebraicType::U64)],
+                &[&[0]],
+                &[&[0]],
+                Some(0),
+            )));
+        }
+        let requires_scan = |sql: &str| {
+            compile_select(parse_and_type_sub(sql, &db).unwrap())
+                .optimize()
+                .unwrap()
+                .requires_unindexed_scan()
+        };
+        // The WebSocket parser doesn't accept SQL LIMIT today. Exercise the
+        // optimized scan shape directly so the index policy remains independent.
+        let ProjectPlan::None(PhysicalPlan::TableScan(mut scan, label)) =
+            compile_select(parse_and_type_sub("SELECT * FROM location_state", &db).unwrap())
+                .optimize()
+                .unwrap()
+        else {
+            panic!("expected a plain table scan");
+        };
+        scan.limit = Some(10);
+        assert!(!PhysicalPlan::TableScan(scan, label).requires_unindexed_scan());
+        for table in tables {
+            let join = format!("SELECT location_state.* FROM location_state JOIN {table} ON {table}.entity_id = location_state.entity_id");
+            assert!(!requires_scan(&join), "{join}");
+            let filtered = format!("{join} WHERE location_state.chunk_index = 5");
+            assert!(!requires_scan(&filtered), "{filtered}");
+        }
+        for (sql, rejected) in [
+            ("SELECT * FROM location_state", false),
+            ("SELECT * FROM location_state WHERE chunk_index = 5", false),
+            ("SELECT * FROM location_state WHERE chunk_index = 5 AND dimension = 2", false),
+            ("SELECT * FROM location_state WHERE dimension = 2", true),
+            ("SELECT location_state.* FROM location_state JOIN building_state ON building_state.dimension = location_state.dimension", true),
+        ] {
+            assert_eq!(requires_scan(sql), rejected, "{sql}");
+        }
     }
 
     /// Both join keys are indexed and unique, but optimization has no table

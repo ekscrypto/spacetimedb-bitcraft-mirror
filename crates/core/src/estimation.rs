@@ -2,8 +2,9 @@ use crate::{
     db::relational_db::{RelationalDB, Tx},
     error::DBError,
 };
-use spacetimedb_datastore::locking_tx_datastore::{state_view::StateView as _, NumDistinctValues};
-use spacetimedb_lib::{identity::AuthCtx, query::Delta};
+use spacetimedb_datastore::locking_tx_datastore::{state_view::StateView, NumDistinctValues};
+use spacetimedb_datastore::system_tables::StVarName;
+use spacetimedb_lib::{identity::AuthCtx, query::Delta, st_var::StVarValue};
 use spacetimedb_physical_plan::plan::{HashJoin, IndexProbe, IxJoin, IxScan, PhysicalExpr, PhysicalPlan, TableScan};
 use spacetimedb_primitives::{ColList, TableId};
 
@@ -28,6 +29,24 @@ pub fn check_row_limit<Query>(
                 "Estimated cardinality ({estimate} rows) exceeds limit ({limit} rows)"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Apply the endpoint's current policy on every admission, including cached subscriptions.
+pub fn check_index_requirement(
+    db: &RelationalDB,
+    tx: &impl StateView,
+    auth: &AuthCtx,
+    setting: StVarName,
+    requires_scan: impl FnOnce() -> bool,
+) -> Result<(), DBError> {
+    if !auth.exceed_row_limit() && requires_scan() && matches!(db.read_var(tx, setting)?, Some(StVarValue::Bool(true)))
+    {
+        let name: &str = setting.into();
+        return Err(DBError::Other(anyhow::anyhow!(
+            "Query requires an unindexed table scan and {name} is enabled"
+        )));
     }
     Ok(())
 }

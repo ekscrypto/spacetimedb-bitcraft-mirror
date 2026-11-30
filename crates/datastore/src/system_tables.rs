@@ -1661,55 +1661,7 @@ impl From<StVarRow> for AlgebraicValue {
     }
 }
 
-/// A system variable that defines a row limit for queries and subscriptions.
-/// If the cardinality of a query is estimated to exceed this limit,
-/// it will be rejected before being executed.
-pub const ST_VARNAME_ROW_LIMIT: &str = "row_limit";
-
-/// The name of a system variable in `st_var`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StVarName {
-    RowLimit,
-}
-impl From<StVarName> for &'static str {
-    fn from(value: StVarName) -> Self {
-        match value {
-            StVarName::RowLimit => ST_VARNAME_ROW_LIMIT,
-        }
-    }
-}
-impl From<StVarName> for AlgebraicValue {
-    fn from(value: StVarName) -> Self {
-        let value: &'static str = value.into();
-        AlgebraicValue::String(value.into())
-    }
-}
-impl FromStr for StVarName {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            ST_VARNAME_ROW_LIMIT => Ok(StVarName::RowLimit),
-            _ => Err(anyhow::anyhow!("Invalid system variable {s}")),
-        }
-    }
-}
-impl_st!([] StVarName, AlgebraicType::String);
-impl_serialize!([] StVarName, (self, ser) => <&'static str>::from(*self).serialize(ser));
-impl<'de> Deserialize<'de> for StVarName {
-    fn deserialize<D: spacetimedb_lib::de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let s = <&str>::deserialize(de)?;
-        s.parse().map_err(D::Error::custom)
-    }
-}
-
-impl StVarName {
-    pub fn type_of(&self) -> AlgebraicType {
-        match self {
-            StVarName::RowLimit => AlgebraicType::U64,
-        }
-    }
-}
+pub use spacetimedb_lib::st_var::{StVarName, ST_VARNAME_ROW_LIMIT};
 
 impl TryFrom<RowRef<'_>> for StVarRow {
     type Error = DatastoreError;

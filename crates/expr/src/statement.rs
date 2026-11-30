@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use spacetimedb_lib::{identity::AuthCtx, st_var::StVarValue, AlgebraicType, AlgebraicValue, ProductValue};
+use spacetimedb_lib::{
+    identity::AuthCtx,
+    st_var::{StVarName, StVarValue},
+    AlgebraicType, AlgebraicValue, ProductValue,
+};
 use spacetimedb_primitives::{ColId, TableId};
 use spacetimedb_sats::raw_identifier::RawIdentifier;
 use spacetimedb_schema::schema::{ColumnSchema, TableOrViewSchema};
@@ -258,12 +262,6 @@ pub struct InvalidVar {
     pub name: RawIdentifier,
 }
 
-const VAR_ROW_LIMIT: &str = "row_limit";
-
-fn is_var_valid(var: &str) -> bool {
-    var == VAR_ROW_LIMIT
-}
-
 const ST_VAR_NAME: &str = "st_var";
 const VALUE_COLUMN: &str = "value";
 
@@ -282,29 +280,26 @@ const VALUE_COLUMN: &str = "value";
 /// ```
 pub fn type_and_rewrite_set(set: SqlSet, tx: &impl SchemaView) -> TypingResult<TableInsert> {
     let SqlSet(SqlIdent(var_name), lit) = set;
-    if !is_var_valid(&var_name) {
-        return Err(InvalidVar { name: var_name }.into());
-    }
-
-    match lit {
-        SqlLiteral::Bool(_) => Err(UnexpectedType::new(&AlgebraicType::U64, &AlgebraicType::Bool).into()),
-        SqlLiteral::Str(_) => Err(UnexpectedType::new(&AlgebraicType::U64, &AlgebraicType::String).into()),
-        SqlLiteral::Hex(_) => Err(UnexpectedType::new(&AlgebraicType::U64, &AlgebraicType::bytes()).into()),
-        SqlLiteral::Num(n) => {
-            let table = tx.schema(ST_VAR_NAME).ok_or_else(|| Unresolved::table(ST_VAR_NAME))?;
-            let var_name = AlgebraicValue::String(var_name.as_ref().into());
-            let sum_value = StVarValue::try_from_primitive(
-                parse(&n, &AlgebraicType::U64)
-                    .map_err(|_| InvalidLiteral::new(n.clone().into_string(), &AlgebraicType::U64))?,
-            )
-            .map_err(|_| InvalidLiteral::new(n.into_string(), &AlgebraicType::U64))?
-            .into();
-            Ok(TableInsert {
-                table,
-                rows: Box::new([ProductValue::from_iter([var_name, sum_value])]),
-            })
+    let var = var_name
+        .parse::<StVarName>()
+        .map_err(|_| InvalidVar { name: var_name })?;
+    let ty = var.type_of();
+    let value = match lit {
+        SqlLiteral::Bool(v) if ty == AlgebraicType::Bool => StVarValue::Bool(v),
+        SqlLiteral::Num(n) if ty == AlgebraicType::U64 => {
+            let value = parse(&n, &ty).map_err(|_| InvalidLiteral::new(n.clone().into_string(), &ty))?;
+            StVarValue::try_from_primitive(value).map_err(|_| InvalidLiteral::new(n.into_string(), &ty))?
         }
-    }
+        SqlLiteral::Bool(_) => return Err(UnexpectedType::new(&ty, &AlgebraicType::Bool).into()),
+        SqlLiteral::Num(_) => return Err(UnexpectedType::new(&ty, &AlgebraicType::U64).into()),
+        SqlLiteral::Str(_) => return Err(UnexpectedType::new(&ty, &AlgebraicType::String).into()),
+        SqlLiteral::Hex(_) => return Err(UnexpectedType::new(&ty, &AlgebraicType::bytes()).into()),
+    };
+    let table = tx.schema(ST_VAR_NAME).ok_or_else(|| Unresolved::table(ST_VAR_NAME))?;
+    Ok(TableInsert {
+        table,
+        rows: Box::new([ProductValue::from_iter([var.into(), value.into()])]),
+    })
 }
 
 /// The concept of `SHOW` only exists in the ast.
@@ -322,7 +317,7 @@ pub fn type_and_rewrite_set(set: SqlSet, tx: &impl SchemaView) -> TypingResult<T
 /// ```
 pub fn type_and_rewrite_show(show: SqlShow, tx: &impl SchemaView) -> TypingResult<ProjectList> {
     let SqlShow(SqlIdent(var_name)) = show;
-    if !is_var_valid(&var_name) {
+    if var_name.parse::<StVarName>().is_err() {
         return Err(InvalidVar { name: var_name }.into());
     }
 

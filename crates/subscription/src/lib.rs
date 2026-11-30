@@ -408,6 +408,8 @@ fn extract_columns(expr: &PhysicalExpr, schema: Option<&Arc<TableSchema>>, colum
 /// Metadata cached with a subscription after query planning is complete.
 #[derive(Debug)]
 struct SubscriptionMetadata {
+    /// Admission uses the initial snapshot plan, even when this subscription is cached.
+    requires_unindexed_scan: bool,
     /// A subscription can read from multiple tables.
     table_ids: Vec<TableId>,
     /// The table or view returned by this plan, if it returns whole rows.
@@ -511,6 +513,10 @@ impl SubscriptionPlan {
     /// The cached executor for the non-incremental query plan.
     pub fn base_plan(&self) -> &PipelinedProject {
         &self.base_plan
+    }
+
+    pub fn requires_unindexed_scan(&self) -> bool {
+        self.metadata.requires_unindexed_scan
     }
 
     pub fn params(&self) -> &ExecutionParams {
@@ -778,6 +784,7 @@ impl SubscriptionPlan {
             plan_opt.collect_views(&mut view_ids);
 
             let metadata = SubscriptionMetadata {
+                requires_unindexed_scan: plan_opt.requires_unindexed_scan(),
                 table_ids,
                 return_schema: plan_opt.return_table(),
                 view_ids: view_ids.into_iter().collect(),

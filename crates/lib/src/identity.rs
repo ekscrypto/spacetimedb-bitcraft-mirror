@@ -23,7 +23,7 @@ pub enum SqlPermission {
     Read(StAccess),
     /// Write access, i.e. executing DML.
     Write,
-    /// If granted, no row limit checks will be performed for subscription queries.
+    /// Bypass query row limits and the WebSocket endpoints' index requirements.
     ExceedRowLimit,
     /// RLS does not apply to database owners (for some definition of owner).
     /// If the subject qualifies as an owner, the permission should be granted.

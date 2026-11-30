@@ -1621,9 +1621,9 @@ impl RelationalDB {
     }
 
     /// Read the value of a system variable from `st_var`
-    pub(crate) fn read_var(&self, tx: &Tx, name: StVarName) -> Result<Option<StVarValue>, DBError> {
-        if let Some(row_ref) = self
-            .iter_by_col_eq(tx, ST_VAR_ID, StVarFields::Name.col_id(), &name.into())?
+    pub fn read_var(&self, tx: &impl StateView, name: StVarName) -> Result<Option<StVarValue>, DBError> {
+        if let Some(row_ref) = tx
+            .iter_by_col_eq(ST_VAR_ID, StVarFields::Name.col_id(), &name.into())?
             .next()
         {
             return Ok(Some(StVarRow::try_from(row_ref)?.value));
