@@ -3292,16 +3292,23 @@ pub(super) fn insert<'a, const GENERATE: bool>(
             // The `tx_row_ref` was not previously present in insert tables,
             // but may still be a set-semantic conflict
             // or may violate a unique constraint with a row in the committed state.
-            // We'll check the set-semantic aspect in (1) and the constraint in (2).
-
-            // (1) Rule out a set-semantic conflict with the committed state.
             // SAFETY:
             // - `commit_table` and `tx_table` use the same schema
             //   because `tx_table` is derived from `commit_table`.
             // - `tx_row_ptr` is correct per post-condition of `tx_table.confirm_insertion(...)`.
-            if let (_, Some(commit_ptr)) =
-                unsafe { Table::find_same_row(commit_table, tx_table, tx_blob_store, tx_row_ptr, tx_row_hash) }
-            {
+            let existing = unsafe {
+                commit_table.check_insert_constraints(tx_table, tx_blob_store, tx_row_ptr, tx_row_hash, |ptr| {
+                    delete_table.contains(ptr)
+                })
+            };
+            let existing = match existing {
+                Ok(existing) => existing,
+                Err(e) => {
+                    tx_table.delete(tx_blob_store, tx_row_ptr, |_| {});
+                    return Err(IndexError::from(e).into());
+                }
+            };
+            if let Some(commit_ptr) = existing {
                 // (insert_undelete)
                 // -----------------------------------------------------
                 // If `row` was already present in the committed state,
@@ -3338,28 +3345,9 @@ pub(super) fn insert<'a, const GENERATE: bool>(
                 delete_table.remove(commit_ptr);
 
                 // No new row was inserted, but return `committed_ptr`.
-                // SAFETY: `find_same_row` told us that `ptr` refers to a valid row in `commit_table`.
+                // SAFETY: The constraint check found a live row in `commit_table`.
                 let row_ref = unsafe { commit_table.get_row_ref_unchecked(commit_blob_store, commit_ptr) };
                 return ok(RowRefInsertion::Existed(row_ref));
-            }
-
-            // Pacify the borrow checker.
-            // SAFETY: `tx_row_ptr` is still correct for `tx_table` per (PC.INS.1).
-            // as there haven't been any interleaving `&mut` calls that could invalidate the pointer.
-            let tx_row_ref = unsafe { tx_table.get_row_ref_unchecked(tx_blob_store, tx_row_ptr) };
-
-            // (2) The `tx_row_ref` did not violate a unique constraint *within* the `tx_table`,
-            // but it could do so wrt., `commit_table`,
-            // assuming the conflicting row hasn't been deleted since.
-            // Ensure that it doesn't, or roll back the insertion.
-            let is_deleted = |commit_ptr| delete_table.contains(commit_ptr);
-            // SAFETY: `commit_table.row_layout() == tx_row_ref.row_layout()` holds
-            // as the `tx_table` is derived from `commit_table`.
-            let res = unsafe { commit_table.check_unique_constraints(tx_row_ref, |ixs| ixs, is_deleted) };
-            if let Err(e) = res {
-                // There was a constraint violation, so undo the insertion.
-                tx_table.delete(tx_blob_store, tx_row_ptr, |_| {});
-                return Err(IndexError::from(e).into());
             }
 
             // SAFETY: `tx_row_ptr` is still correct for `tx_table` per (PC.INS.1).

@@ -594,6 +594,51 @@ impl Table {
         Ok(())
     }
 
+    /// Check a staged insert against this table. Return an identical row (even if
+    /// marked deleted, so the caller can undelete it), or reject a live key conflict.
+    ///
+    /// # Safety
+    /// `staged` must have the same row layout as `self`, and `ptr` must be live in `staged`.
+    pub unsafe fn check_insert_constraints(
+        &self,
+        staged: &Table,
+        blobs: &dyn BlobStore,
+        ptr: RowPointer,
+        hash: Option<RowHash>,
+        is_deleted: impl Fn(RowPointer) -> bool,
+    ) -> Result<Option<RowPointer>, UniqueConstraintViolation> {
+        // SAFETY: The caller guarantees `ptr` is live.
+        let row = unsafe { staged.get_row_ref_unchecked(blobs, ptr) };
+        let mut indexes = self.indexes.iter();
+        if self.pointer_map.is_some() {
+            // SAFETY: The caller guarantees matching layouts and a live pointer.
+            let (_, same) = unsafe { Self::find_same_row_via_pointer_map(self, staged, blobs, ptr, hash) };
+            if same.is_some() {
+                return Ok(same);
+            }
+        } else {
+            // A single unique key is sufficient to rule out an identical row.
+            // Use the same probe to enforce that index's unique constraint.
+            let (&id, index) = indexes
+                .find(|(_, index)| index.is_unique())
+                .expect("expected a unique index");
+            // SAFETY: `row` has this table's layout.
+            let key = unsafe { index.key_from_row(row) };
+            if let Some(existing) = index.seek_point(&key).next() {
+                // SAFETY: `existing` is in this index; `ptr` is live in the matching layout.
+                if unsafe { Self::eq_row_in_page(self, existing, staged, ptr) } {
+                    return Ok(Some(existing));
+                }
+                if !is_deleted(existing) {
+                    return Err(self.build_error_unique(index, id, row));
+                }
+            }
+        }
+        // SAFETY: `row` has this table's layout. Check all remaining unique indexes.
+        unsafe { self.check_unique_constraints(row, |_| indexes, is_deleted) }?;
+        Ok(None)
+    }
+
     /// Insert a `row` into this table, storing its large var-len members in the `blob_store`.
     ///
     /// On success, returns the hash, if any, of the newly-inserted row,

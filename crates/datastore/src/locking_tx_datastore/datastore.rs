@@ -2544,6 +2544,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn deleted_unique_key_does_not_mask_second_constraint() -> ResultTest<()> {
+        let (db, mut tx, table) = setup_table()?;
+        let first = u32_str_u32(1, "first", 10);
+        let second = u32_str_u32(2, "second", 20);
+        insert(&db, &mut tx, table, &first)?;
+        insert(&db, &mut tx, table, &second)?;
+        commit(&db, tx)?;
+
+        let mut tx = begin_mut_tx(&db);
+        assert!(tx.delete_by_row_value(table, &first)?);
+        // The id may be reused but the name is still owned by another live row.
+        let err = expect_index_err(insert(&db, &mut tx, table, &u32_str_u32(1, "second", 30)));
+        assert!(matches!(err, IndexError::UniqueConstraintViolation(_)));
+        // The failed insert left no staged row, and the original can be undeleted.
+        insert(&db, &mut tx, table, &first)?;
+        assert_eq!(commit(&db, tx)?.iter_table_entries().count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn test_update_brings_back_deleted_commit_row_repro_2296() -> ResultTest<()> {
         // Get us a datastore and tx.
         let datastore = get_datastore()?;
