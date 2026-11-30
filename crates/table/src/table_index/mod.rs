@@ -1579,7 +1579,7 @@ impl TypedIndex {
             (BTreeF64(i), F64(k)) => i.delete(k, ptr),
             (BTreeString(i), String(k)) => i.delete(k.borrow(), ptr),
             (BTreeAV(i), AV(k)) => i.delete(k.borrow(), ptr),
-            (BTreeFixed16(i), Fixed16(k)) => i.delete(&k.into_full_key(), ptr),
+            (BTreeFixed16(i), Fixed16(k)) => i.delete_copy_key(k.into_full_key(), ptr),
             (BTreeBytesKey8(i), BytesKey8B(k)) => i.delete(k, ptr),
             (BTreeBytesKey16(i), BytesKey16(k)) => i.delete(k, ptr),
             (BTreeBytesKey32(i), BytesKey32(k)) => i.delete_copy_key(*k, ptr),
