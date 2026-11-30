@@ -39,9 +39,11 @@
 //! and is tolerated (up to [`PROBE_LATE_HARD_TIMEOUT`]) instead of
 //! cold-resetting the session into a re-seed cascade.
 
+mod streaming;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -50,7 +52,7 @@ use http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use spacetimedb::util::thread_scheduling::deprioritize_mirror_background_thread;
 use spacetimedb_client_api_messages::websocket::common::{
     QuerySetId, RowListLen, SERVER_MSG_COMPRESSION_TAG_BROTLI, SERVER_MSG_COMPRESSION_TAG_GZIP,
-    SERVER_MSG_COMPRESSION_TAG_NONE,
+    SERVER_MSG_COMPRESSION_TAG_NONE, SERVER_MSG_COMPRESSION_TAG_ZSTD,
 };
 use spacetimedb_client_api_messages::websocket::v2::{
     ClientMessage, OneOffQuery, QueryRows, ServerMessage, Subscribe, TableUpdateRows, TransactionUpdate,
@@ -71,6 +73,8 @@ use crate::byte_count::ByteCountStream;
 use crate::coordinator_client::CoordinatorPermit;
 use crate::observer::MirrorObserverRegistry;
 use crate::status::{ByteCounter, MirrorStatusHandle, SeedApplyProgress};
+
+const TIMING_TARGET: &str = "spacetimedb_public_mirror_client::seed_timing";
 
 const SUBPROTOCOL_V2: &str = spacetimedb_client_api_messages::websocket::v2::BIN_PROTOCOL;
 
@@ -314,7 +318,8 @@ pub async fn connect_and_mirror(
     *live_started = None;
     *failed_table = None;
     let row_types = build_row_types(module_def)?;
-    let request = build_connect_request(&config)?;
+    let use_zstd = std::env::var("STDB_LAB_UPSTREAM_ZSTD").as_deref() == Ok("1");
+    let request = build_connect_request(&config, use_zstd)?;
     log::info!(
         "public-mirror: connecting to {} (database={}, auth_bytes={})",
         request.uri(),
@@ -393,6 +398,7 @@ pub async fn connect_and_mirror(
         probe_answered: true,
         probe_sent_at: None,
         applier: Applier::default(),
+        response_times: ResponseTimes::default(),
         row_types: Arc::new(row_types),
         on_update,
         status,
@@ -457,6 +463,7 @@ where
         );
     }
 
+    let seed_started = tokio::time::Instant::now();
     for (idx, table) in tables.iter().enumerate() {
         if let Err(e) = subscribe_table(ctx, table, idx, tables.len()).await {
             *failed_table = Some(table.clone());
@@ -491,6 +498,15 @@ where
         return Err(UpstreamError::Apply(format!("observer on_live: {e:#}")));
     }
 
+    log::debug!(
+        target: TIMING_TARGET,
+        "public-mirror: seed to live: database={} tables={} paced={} elapsed_ms={}",
+        ctx.observers.database,
+        tables.len(),
+        ctx.pace_seeds,
+        seed_started.elapsed().as_millis(),
+    );
+    ctx.response_times.report(&ctx.observers.database, "seed");
     log::info!(
         "public-mirror: all {} tables subscribed; entering live update loop",
         tables.len()
@@ -628,6 +644,7 @@ struct SessionCtx<S> {
     probe_answered: bool,
     probe_sent_at: Option<tokio::time::Instant>,
     applier: Applier,
+    response_times: ResponseTimes,
     row_types: Arc<HashMap<String, ProductType>>,
     on_update: ApplyFn,
     status: MirrorStatusHandle,
@@ -725,6 +742,7 @@ where
             }
             RawEvent::ProbeSend => {
                 send_liveness_probe(&mut self.sock).await?;
+                self.response_times.report(&self.observers.database, "live");
                 self.probe_answered = false;
                 self.probe_sent_at = Some(tokio::time::Instant::now());
                 self.probe_sent_bytes = self.counter.bytes_total();
@@ -829,6 +847,39 @@ where
         }
     }
 
+    /// Time the work on the thread that performs it, excluding queueing on the blocking pool.
+    async fn decode_frame<T, F>(&mut self, frame: Bytes, convert: F) -> Result<T, UpstreamError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                ServerMessage,
+                &HashMap<String, ProductType>,
+                &HashSet<String>,
+                &MirrorStatusHandle,
+            ) -> Result<T, UpstreamError>
+            + Send
+            + 'static,
+    {
+        let offload = is_heavy_frame(&frame);
+        let decode =
+            move |types: &HashMap<String, ProductType>, events: &HashSet<String>, status: &MirrorStatusHandle| {
+                decode_response(&frame, |server| convert(server, types, events, status))
+            };
+        let (value, times) = if offload {
+            let row_types = Arc::clone(&self.row_types);
+            let event_tables = Arc::clone(&self.event_tables);
+            let status = self.status.clone();
+            self.run_blocking_decode(move || decode(&row_types, &event_tables, &status))
+                .await?
+        } else {
+            decode(&self.row_types, &self.event_tables, &self.status)?
+        };
+        if let Some(times) = times {
+            self.response_times.add(times);
+        }
+        Ok(value)
+    }
+
     /// Decode one background frame and route it, then any frames deferred
     /// while it decoded off-thread — strictly in arrival order. Heavy frames
     /// (see [`is_heavy_frame`]) decode on the blocking pool: keeping the
@@ -845,17 +896,7 @@ where
                     None => return Ok(()),
                 },
             };
-            let decoded = if is_heavy_frame(&frame) {
-                let row_types = Arc::clone(&self.row_types);
-                let event_tables = Arc::clone(&self.event_tables);
-                let status = self.status.clone();
-                self.run_blocking_decode(move || {
-                    decode_background_frame(&frame, &row_types, &event_tables, &status)
-                })
-                .await?
-            } else {
-                decode_background_frame(&frame, &self.row_types, &self.event_tables, &self.status)?
-            };
+            let decoded = self.decode_frame(frame, classify_background).await?;
             self.apply_decoded_background(decoded)?;
         }
     }
@@ -879,17 +920,12 @@ where
                     None => return Ok(None),
                 },
             };
-            let decoded = if is_heavy_frame(&frame) {
-                let row_types = Arc::clone(&self.row_types);
-                let event_tables = Arc::clone(&self.event_tables);
-                let status = self.status.clone();
-                self.run_blocking_decode(move || {
-                    decode_seed_wait_frame(&frame, query_set_id, &row_types, &event_tables, &status)
+            let wire_bytes = frame.len();
+            let decoded = self
+                .decode_frame(frame, move |server, types, events, status| {
+                    classify_seed_wait(server, wire_bytes, query_set_id, types, events, status)
                 })
-                .await?
-            } else {
-                decode_seed_wait_frame(&frame, query_set_id, &self.row_types, &self.event_tables, &self.status)?
-            };
+                .await?;
             match decoded {
                 SeedWaitDecode::Seed {
                     tables_ops,
@@ -967,7 +1003,7 @@ where
             }
             match self.next_event().await? {
                 Event::Frame(frame) => {
-                    let server = decode_server_message(&frame)?;
+                    let server = decode_server_message(&frame, None)?;
                     match server {
                         ServerMessage::InitialConnection(ic) => {
                             log::info!("public-mirror: identity token received (identity={})", ic.identity);
@@ -1332,13 +1368,66 @@ fn classify_background(
     })
 }
 
-fn decode_background_frame(
+#[derive(Default)]
+struct ResponseTimes {
+    messages: u64,
+    compressed: u64,
+    zstd: u64,
+    wire_bytes: u64,
+    decompress: Duration,
+    parse: Duration,
+    convert: Duration,
+}
+
+impl ResponseTimes {
+    fn add(&mut self, frame: Self) {
+        self.messages += frame.messages;
+        self.compressed += frame.compressed;
+        self.zstd += frame.zstd;
+        self.wire_bytes += frame.wire_bytes;
+        self.decompress += frame.decompress;
+        self.parse += frame.parse;
+        self.convert += frame.convert;
+    }
+
+    fn report(&mut self, database: &str, phase: &str) {
+        log::debug!(
+            target: TIMING_TARGET,
+            "public-mirror: response timing: database={database} phase={phase} messages={} compressed={} zstd={} wire_bytes={} decompress_ms={} bsatn_parse_ms={} row_convert_ms={}",
+            self.messages,
+            self.compressed,
+            self.zstd,
+            self.wire_bytes,
+            self.decompress.as_millis(),
+            self.parse.as_millis(),
+            self.convert.as_millis(),
+        );
+        *self = Self::default();
+    }
+}
+
+fn decode_response<T>(
     frame: &[u8],
-    row_types: &HashMap<String, ProductType>,
-    event_tables: &HashSet<String>,
-    status: &MirrorStatusHandle,
-) -> Result<DecodedBackground, UpstreamError> {
-    classify_background(decode_server_message(frame)?, row_types, event_tables, status)
+    convert: impl FnOnce(ServerMessage) -> Result<T, UpstreamError>,
+) -> Result<(T, Option<ResponseTimes>), UpstreamError> {
+    if !log::log_enabled!(target: TIMING_TARGET, log::Level::Debug) {
+        return Ok((convert(decode_server_message(frame, None)?)?, None));
+    }
+    let mut decompress = Duration::ZERO;
+    let start = Instant::now();
+    let server = decode_server_message(frame, Some(&mut decompress))?;
+    let parsed = Instant::now();
+    let value = convert(server)?;
+    let times = ResponseTimes {
+        messages: 1,
+        compressed: u64::from(frame[0] != SERVER_MSG_COMPRESSION_TAG_NONE),
+        zstd: u64::from(frame[0] == SERVER_MSG_COMPRESSION_TAG_ZSTD),
+        wire_bytes: frame.len() as u64,
+        decompress,
+        parse: (parsed - start).saturating_sub(decompress),
+        convert: parsed.elapsed(),
+    };
+    Ok((value, Some(times)))
 }
 
 /// Whether a frame must be decompressed + decoded on the blocking pool: any
@@ -1351,7 +1440,7 @@ fn is_heavy_frame(frame: &[u8]) -> bool {
     }
     matches!(
         frame.first(),
-        Some(&SERVER_MSG_COMPRESSION_TAG_BROTLI) | Some(&SERVER_MSG_COMPRESSION_TAG_GZIP)
+        Some(&SERVER_MSG_COMPRESSION_TAG_BROTLI) | Some(&SERVER_MSG_COMPRESSION_TAG_GZIP) | Some(&SERVER_MSG_COMPRESSION_TAG_ZSTD)
     ) && frame.len() >= OFFLOAD_COMPRESSED_BYTES
 }
 
@@ -1368,16 +1457,15 @@ enum SeedWaitDecode {
     Background(DecodedBackground),
 }
 
-/// Decode one binary frame received while awaiting `SubscribeApplied`.
-fn decode_seed_wait_frame(
-    frame: &[u8],
+/// Classify a decoded response received while awaiting `SubscribeApplied`.
+fn classify_seed_wait(
+    server: ServerMessage,
+    wire_bytes: usize,
     query_set_id: u32,
     row_types: &HashMap<String, ProductType>,
     event_tables: &HashSet<String>,
     status: &MirrorStatusHandle,
 ) -> Result<SeedWaitDecode, UpstreamError> {
-    let wire_bytes = frame.len();
-    let server = decode_server_message(frame)?;
     match server {
         ServerMessage::SubscribeApplied(sap) => {
             if sap.query_set_id.id != query_set_id {
@@ -1435,12 +1523,12 @@ fn transaction_to_update(
                         // slices into the shared row blob — one allocation per
                         // table, not one per row.
                         inserts.extend(&p.inserts);
-                        delete_bytes.extend(&p.deletes);
                         for row in &p.deletes {
                             let mut bytes: &[u8] = row.as_ref();
                             let pv = ProductValue::decode(row_ty, &mut bytes)
                                 .map_err(|e| UpstreamError::Decode(format!("delete row for {table_name}: {e}")))?;
                             deletes.push(pv);
+                            delete_bytes.push(row);
                         }
                     }
                     TableUpdateRows::EventTable(e) => {
@@ -1535,22 +1623,6 @@ fn query_rows_to_ops(
     Ok(out)
 }
 
-fn brotli_decompress(data: &[u8]) -> Result<Vec<u8>, UpstreamError> {
-    let mut out = Vec::new();
-    let mut reader = data;
-    brotli::BrotliDecompress(&mut reader, &mut out).map_err(|e| UpstreamError::Decode(format!("brotli: {e}")))?;
-    Ok(out)
-}
-
-fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, UpstreamError> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(data)
-        .read_to_end(&mut out)
-        .map_err(|e| UpstreamError::Decode(format!("gzip: {e}")))?;
-    Ok(out)
-}
-
 fn encode_subscribe(request_id: u32, query_set_id: u32, query: &str) -> Result<Vec<u8>, UpstreamError> {
     let msg = ClientMessage::Subscribe(Subscribe {
         query_strings: vec![query.to_string().into_boxed_str()].into_boxed_slice(),
@@ -1560,29 +1632,35 @@ fn encode_subscribe(request_id: u32, query_set_id: u32, query: &str) -> Result<V
     bsatn::to_vec(&msg).map_err(|e| UpstreamError::Encode(e.to_string()))
 }
 
-/// Decode a server frame, transparently handling whole-message brotli/gzip
+/// Decode a server frame, transparently handling whole-message Brotli/gzip/Zstd
 /// compression (leading tag byte).
-fn decode_server_message(data: &[u8]) -> Result<ServerMessage, UpstreamError> {
+fn decode_server_message(data: &[u8], decompress: Option<&mut Duration>) -> Result<ServerMessage, UpstreamError> {
     let Some((&tag, payload)) = data.split_first() else {
         return Err(UpstreamError::FrameTooShort(0));
     };
-    let decompressed;
-    let payload: &[u8] = match tag {
-        SERVER_MSG_COMPRESSION_TAG_NONE => payload,
-        SERVER_MSG_COMPRESSION_TAG_BROTLI => {
-            decompressed = brotli_decompress(payload)?;
-            &decompressed
-        }
-        SERVER_MSG_COMPRESSION_TAG_GZIP => {
-            decompressed = gzip_decompress(payload)?;
-            &decompressed
-        }
-        other => return Err(UpstreamError::UnknownCompression(other)),
-    };
-    if payload.is_empty() {
-        return Err(UpstreamError::FrameTooShort(data.len()));
+    match tag {
+        SERVER_MSG_COMPRESSION_TAG_NONE if payload.is_empty() => Err(UpstreamError::FrameTooShort(data.len())),
+        SERVER_MSG_COMPRESSION_TAG_NONE => bsatn::from_slice(payload).map_err(|e| UpstreamError::Decode(e.to_string())),
+        SERVER_MSG_COMPRESSION_TAG_BROTLI => streaming::decode(
+            || Ok(brotli::Decompressor::new(payload, 4096)),
+            "brotli",
+            data.len(),
+            decompress,
+        ),
+        SERVER_MSG_COMPRESSION_TAG_GZIP => streaming::decode(
+            || Ok(flate2::bufread::GzDecoder::new(payload)),
+            "gzip",
+            data.len(),
+            decompress,
+        ),
+        SERVER_MSG_COMPRESSION_TAG_ZSTD => streaming::decode(
+            || zstd::stream::read::Decoder::with_buffer(payload),
+            "zstd",
+            data.len(),
+            decompress,
+        ),
+        other => Err(UpstreamError::UnknownCompression(other)),
     }
-    bsatn::from_slice::<ServerMessage>(payload).map_err(|e| UpstreamError::Decode(e.to_string()))
 }
 
 async fn next_binary<S>(sock: &mut WebSocketStream<S>) -> Result<Bytes, UpstreamError>
@@ -1612,6 +1690,7 @@ where
 
 fn build_connect_request(
     config: &UpstreamConfig,
+    use_zstd: bool,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, UpstreamError> {
     let mut url = config.host.clone();
     match url.scheme() {
@@ -1631,10 +1710,8 @@ fn build_connect_request(
         path.push_str("/subscribe");
         url.set_path(&path);
     }
-    // Brotli cuts large seed snapshots ~7–10x on the wire (upstream compresses
-    // at its fastest level), which shrinks subscribe-gate hold time and the
-    // window in which a mid-seed disconnect forces a full re-seed.
-    url.query_pairs_mut().clear().append_pair("compression", "Brotli");
+    let compression = if use_zstd { "Zstd" } else { "Gzip" };
+    url.query_pairs_mut().clear().append_pair("compression", compression);
 
     let mut request = url
         .to_string()
@@ -1823,11 +1900,11 @@ mod tests {
     #[test]
     fn decode_server_message_rejects_unknown_tag_and_empty() {
         assert!(matches!(
-            decode_server_message(&[]),
+            decode_server_message(&[], None),
             Err(UpstreamError::FrameTooShort(0))
         ));
         assert!(matches!(
-            decode_server_message(&[9, 1, 2]),
+            decode_server_message(&[9, 1, 2], None),
             Err(UpstreamError::UnknownCompression(9))
         ));
     }
@@ -1873,7 +1950,8 @@ mod tests {
             .into_boxed_slice(),
         }]);
 
-        let decoded = decode_background_frame(&frame, &row_types, &allow, &status).unwrap();
+        let (decoded, _) =
+            decode_response(&frame, |msg| classify_background(msg, &row_types, &allow, &status)).unwrap();
         let DecodedBackground::Update(Some(update)) = decoded else {
             panic!("expected a live update, got {decoded:?}");
         };
@@ -1904,7 +1982,8 @@ mod tests {
             .into_boxed_slice(),
         }]);
 
-        let decoded = decode_background_frame(&frame, &row_types, &allow, &status).unwrap();
+        let (decoded, _) =
+            decode_response(&frame, |msg| classify_background(msg, &row_types, &allow, &status)).unwrap();
         assert!(matches!(decoded, DecodedBackground::Update(None)));
     }
 
@@ -1922,7 +2001,7 @@ mod tests {
                 rows: vec![
                     TableUpdateRows::PersistentTable(PersistentTableRows {
                         inserts: fixed_rows(&[1]),
-                        deletes: fixed_rows(&[2]),
+                        deletes: fixed_rows(&[2, 7]),
                     }),
                     TableUpdateRows::EventTable(EventTableRows {
                         events: fixed_rows(&[3]),
@@ -1939,14 +2018,20 @@ mod tests {
             },
         ]);
 
-        let decoded = decode_background_frame(&frame, &row_types, &allow, &status).unwrap();
+        let (decoded, _) =
+            decode_response(&frame, |msg| classify_background(msg, &row_types, &allow, &status)).unwrap();
         let DecodedBackground::Update(Some(update)) = decoded else {
             panic!("expected a live update, got {decoded:?}");
         };
         let inserts: usize = update.tables.iter().map(|ops| ops.inserts.len()).sum();
         let deletes: usize = update.tables.iter().map(|ops| ops.deletes.len()).sum();
         assert_eq!(inserts, 3, "persistent insert + 2 forwarded event rows");
-        assert_eq!(deletes, 1, "persistent delete decoded against the row type");
+        assert_eq!(deletes, 2, "persistent deletes decoded against the row type");
+        let ops = &update.tables[0];
+        assert_eq!(ops.delete_bytes, [Bytes::from_static(&[2]), Bytes::from_static(&[7])]);
+        for (value, bytes) in ops.deletes.iter().zip(&ops.delete_bytes) {
+            assert_eq!(bsatn::to_vec(value).unwrap(), bytes.as_ref());
+        }
     }
 
     #[test]
@@ -1963,68 +2048,95 @@ mod tests {
         assert!(is_heavy_frame(&brotli_at_threshold));
         let gzip_at_threshold = vec![SERVER_MSG_COMPRESSION_TAG_GZIP; OFFLOAD_COMPRESSED_BYTES];
         assert!(is_heavy_frame(&gzip_at_threshold));
+        let zstd_at_threshold = vec![SERVER_MSG_COMPRESSION_TAG_ZSTD; OFFLOAD_COMPRESSED_BYTES];
+        assert!(is_heavy_frame(&zstd_at_threshold));
         // Uncompressed tag does not get the compressed threshold.
         let plain_below_large = vec![SERVER_MSG_COMPRESSION_TAG_NONE; OFFLOAD_COMPRESSED_BYTES];
         assert!(!is_heavy_frame(&plain_below_large));
     }
 
     #[test]
-    fn decode_server_message_brotli_and_gzip_roundtrip() {
-        use spacetimedb_client_api_messages::websocket::v2::InitialConnection;
-        let msg = ServerMessage::InitialConnection(InitialConnection {
+    fn compressed_messages_match_plain_decode_and_reject_corruption() {
+        use spacetimedb_client_api_messages::websocket::v2::{InitialConnection, SingleTableRows, SubscribeApplied};
+        use std::io::Write;
+
+        let hello = ServerMessage::InitialConnection(InitialConnection {
             identity: Identity::ZERO,
             token: "tok".into(),
             connection_id: ConnectionId::ZERO,
         });
-        let raw = bsatn::to_vec(&msg).unwrap();
+        // Both the variable-size row offsets and the packed row data span decoder buffers.
+        let offsets = (0..9000).map(|i| i * 20).collect::<Vec<u64>>();
+        let rows = BsatnRowList::new(RowSizeHint::RowOffsets(offsets.into()), vec![42; 180_000].into());
+        let seed = ServerMessage::SubscribeApplied(SubscribeApplied {
+            request_id: 1,
+            query_set_id: QuerySetId::new(1),
+            rows: QueryRows {
+                tables: vec![SingleTableRows {
+                    table: "t".into(),
+                    rows: rows.clone(),
+                }]
+                .into_boxed_slice(),
+            },
+        });
+        let live = tu_frame(vec![TableUpdate {
+            table_name: "t".into(),
+            rows: vec![TableUpdateRows::PersistentTable(PersistentTableRows {
+                inserts: rows,
+                deletes: fixed_rows(&[1, 2]),
+            })]
+            .into_boxed_slice(),
+        }]);
 
-        // Uncompressed (tag 0).
-        let mut frame = vec![SERVER_MSG_COMPRESSION_TAG_NONE];
-        frame.extend_from_slice(&raw);
-        assert!(matches!(
-            decode_server_message(&frame).unwrap(),
-            ServerMessage::InitialConnection(_)
-        ));
+        for raw in [
+            bsatn::to_vec(&hello).unwrap(),
+            bsatn::to_vec(&seed).unwrap(),
+            live[1..].to_vec(),
+        ] {
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 1,
+                ..Default::default()
+            };
+            let mut brotli = vec![SERVER_MSG_COMPRESSION_TAG_BROTLI];
+            brotli::BrotliCompress(&mut raw.as_slice(), &mut brotli, &params).unwrap();
+            let mut gzip =
+                flate2::write::GzEncoder::new(vec![SERVER_MSG_COMPRESSION_TAG_GZIP], flate2::Compression::fast());
+            gzip.write_all(&raw).unwrap();
+            let mut gzip = gzip.finish().unwrap();
 
-        // Brotli (tag 1).
-        let mut compressed = Vec::new();
-        let params = brotli::enc::BrotliEncoderParams {
-            quality: 1,
-            ..Default::default()
-        };
-        brotli::BrotliCompress(&mut raw.as_slice(), &mut compressed, &params).unwrap();
-        let mut frame = vec![SERVER_MSG_COMPRESSION_TAG_BROTLI];
-        frame.extend_from_slice(&compressed);
-        assert!(matches!(
-            decode_server_message(&frame).unwrap(),
-            ServerMessage::InitialConnection(_)
-        ));
+            let mut zstd = zstd::stream::write::Encoder::new(vec![SERVER_MSG_COMPRESSION_TAG_ZSTD], -2).unwrap();
+            zstd.include_checksum(true).unwrap();
+            zstd.write_all(&raw).unwrap();
+            let mut zstd = zstd.finish().unwrap();
 
-        // Gzip (tag 2).
-        let mut compressed = Vec::new();
-        {
-            use std::io::Write;
-            let mut enc = flate2::write::GzEncoder::new(&mut compressed, flate2::Compression::fast());
-            enc.write_all(&raw).unwrap();
-            enc.finish().unwrap();
+            for compressed in [&brotli, &gzip, &zstd] {
+                let mut codec_time = Duration::ZERO;
+                for timing in [None, Some(&mut codec_time)] {
+                    let decoded = decode_server_message(compressed, timing).unwrap();
+                    assert_eq!(bsatn::to_vec(&decoded).unwrap(), raw);
+                }
+                assert!(decode_server_message(&compressed[..compressed.len() - 1], None).is_err());
+            }
+            // The entire message may already have been parsed before the checksum is read.
+            let crc = gzip.len() - 8;
+            gzip[crc] ^= 1;
+            assert!(decode_server_message(&gzip, None).is_err());
+            *zstd.last_mut().unwrap() ^= 1;
+            assert!(decode_server_message(&zstd, None).is_err());
         }
-        let mut frame = vec![SERVER_MSG_COMPRESSION_TAG_GZIP];
-        frame.extend_from_slice(&compressed);
-        assert!(matches!(
-            decode_server_message(&frame).unwrap(),
-            ServerMessage::InitialConnection(_)
-        ));
     }
 
     #[test]
-    fn connect_request_asks_for_brotli() {
+    fn connect_request_selects_gzip_or_zstd() {
         let cfg = UpstreamConfig {
             host: Url::parse("wss://ea.example").unwrap(),
             database: "bitcraft-live-1".into(),
             auth_token: None,
             connect_timeout: Duration::from_secs(1),
         };
-        let req = build_connect_request(&cfg).unwrap();
-        assert!(req.uri().query().unwrap().contains("compression=Brotli"));
+        let req = build_connect_request(&cfg, false).unwrap();
+        assert_eq!(req.uri().query(), Some("compression=Gzip"));
+        let req = build_connect_request(&cfg, true).unwrap();
+        assert_eq!(req.uri().query(), Some("compression=Zstd"));
     }
 }

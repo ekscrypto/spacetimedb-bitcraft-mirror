@@ -36,6 +36,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

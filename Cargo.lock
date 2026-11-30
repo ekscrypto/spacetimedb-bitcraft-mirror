@@ -8868,6 +8868,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.27.0",
  "url",
+ "zstd",
 ]
 
 [[package]]
