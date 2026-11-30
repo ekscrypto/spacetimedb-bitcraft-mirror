@@ -1,5 +1,5 @@
-use super::{IxScanInfo, MAX_EXACT_INDEX_COLS};
-use crate::plan::{IndexProbe, Label, PhysicalExpr};
+use super::{and_expr, equality_term, IxScanInfo, MAX_EXACT_INDEX_COLS};
+use crate::plan::{IndexBranch, IndexProbe, Label, PhysicalExpr};
 use spacetimedb_lib::AlgebraicValue;
 use spacetimedb_primitives::ColId;
 use spacetimedb_schema::schema::TableSchema;
@@ -25,6 +25,56 @@ fn branch_key(branch: &[PhysicalExpr], label: Label, columns: &[ColId]) -> Optio
             columns.iter().map(literal).collect::<Option<Vec<_>>>()?,
         )),
     }
+}
+
+/// When there is no common index, each arm needs its own indexed equality.
+/// Remove only the term used for that seek. Evaluate the remaining terms
+/// against rows from that arm, not against the much larger union of candidates.
+pub(super) fn select_mixed(
+    schema: &TableSchema,
+    label: Label,
+    branches: &[PhysicalExpr],
+    pos: usize,
+) -> Option<IxScanInfo> {
+    let mut probes = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let terms = match branch {
+            PhysicalExpr::LogOp(LogOp::And, terms) => terms.as_slice(),
+            term => std::slice::from_ref(term),
+        };
+        let (unique, term_pos, index_id, key) = terms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, term)| {
+                let (col, PhysicalExpr::Value(key)) = equality_term(term, label)? else {
+                    return None;
+                };
+                let index = schema
+                    .indexes
+                    .iter()
+                    .find(|ix| ix.index_algorithm.columns().as_singleton() == Some(col))?;
+                Some((
+                    schema.is_unique(&index.index_algorithm.columns()),
+                    i,
+                    index.index_id,
+                    key,
+                ))
+            })
+            .max_by_key(|(unique, ..)| *unique)?;
+        let mut remaining = terms.to_vec();
+        remaining.remove(term_pos);
+        let filter = and_expr(remaining);
+        probes.push((unique, IndexBranch { index_id, key, filter }));
+    }
+    // A unique probe contributes at most one row to the overlap set. Stream
+    // nonunique probes last so the final posting list need not be stored.
+    probes.sort_by_key(|(unique, _)| !unique);
+    let branches: Box<[_]> = probes.into_iter().map(|(_, probe)| probe).collect();
+    Some(IxScanInfo {
+        index_id: branches.first()?.index_id,
+        consumed_exprs: vec![pos],
+        probe: IndexProbe::Union(branches),
+    })
 }
 
 /// All disjuncts must imply a complete literal key on the *same* index.

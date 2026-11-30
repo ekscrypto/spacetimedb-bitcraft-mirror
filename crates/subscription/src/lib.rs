@@ -1,13 +1,13 @@
 use anyhow::{bail, Result};
 use spacetimedb_data_structures::map::{HashCollectionExt as _, HashSet};
 use spacetimedb_execution::{
-    pipelined::{PipelinedExecutor, PipelinedIxJoin, PipelinedIxScan, PipelinedProject},
+    pipelined::{PipelinedExecutor, PipelinedIxJoin, PipelinedProject},
     Datastore, DeltaStore, ExecutionParams, Row,
 };
 use spacetimedb_expr::{check::SchemaView, expr::CollectViews};
 use spacetimedb_lib::{identity::AuthCtx, metrics::ExecutionMetrics, query::Delta, AlgebraicValue};
 use spacetimedb_physical_plan::plan::{
-    IxScan, Label, ParamResolver, PhysicalExpr, PhysicalPlan, ProjectPlan, TableScan,
+    IndexProbe, IxScan, Label, ParamResolver, PhysicalExpr, PhysicalPlan, ProjectPlan, TableScan,
 };
 use spacetimedb_primitives::{ColId, ColList, IndexId, TableId, ViewId};
 use spacetimedb_query::compile_subscription;
@@ -36,8 +36,10 @@ impl Fragments {
         let mut index_ids = HashSet::new();
         for plan in self.insert_plans.iter().chain(self.delete_plans.iter()) {
             plan.visit(&mut |plan| match plan {
-                PipelinedExecutor::IxScan(PipelinedIxScan { table_id, index_id, .. })
-                | PipelinedExecutor::IxJoin(PipelinedIxJoin {
+                PipelinedExecutor::IxScan(scan) => {
+                    index_ids.extend(scan.index_ids().map(|id| (scan.table_id, id)));
+                }
+                PipelinedExecutor::IxJoin(PipelinedIxJoin {
                     rhs_table: table_id,
                     rhs_index: index_id,
                     ..
@@ -330,7 +332,17 @@ impl SubscriptionPlanMetrics {
     fn from_physical_plan(plan: &PhysicalPlan) -> Self {
         let has_table_scan = plan.any(&|p| matches!(p, PhysicalPlan::TableScan(..)));
         let has_index_scan = plan.any(&|p| matches!(p, PhysicalPlan::IxScan(..)));
-        let has_post_filter = plan.any(&|p| matches!(p, PhysicalPlan::Filter(..)));
+        let has_post_filter = plan.any(&|p| match p {
+            PhysicalPlan::Filter(..) => true,
+            PhysicalPlan::IxScan(
+                IxScan {
+                    probe: IndexProbe::Union(branches),
+                    ..
+                },
+                _,
+            ) => branches.iter().any(|branch| branch.filter.is_some()),
+            _ => false,
+        });
 
         let scan_type = if has_table_scan && has_index_scan {
             "mixed"
@@ -357,10 +369,21 @@ impl SubscriptionPlanMetrics {
         });
 
         let mut columns = Vec::new();
-        plan.visit(&mut |p| {
-            if let PhysicalPlan::Filter(_, expr) = p {
-                extract_columns(expr, schema.as_ref(), &mut columns);
+        plan.visit(&mut |p| match p {
+            PhysicalPlan::Filter(_, expr) => extract_columns(expr, schema.as_ref(), &mut columns),
+            PhysicalPlan::IxScan(
+                IxScan {
+                    schema,
+                    probe: IndexProbe::Union(branches),
+                    ..
+                },
+                _,
+            ) => {
+                for expr in branches.iter().filter_map(|branch| branch.filter.as_ref()) {
+                    extract_columns(expr, Some(schema), &mut columns);
+                }
             }
+            _ => {}
         });
 
         Self {

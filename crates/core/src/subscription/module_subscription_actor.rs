@@ -2977,6 +2977,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_index_or_snapshot_and_updates() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let table = db.create_table_for_test_with_the_works(
+            "location_state",
+            &[("entity_id", AlgebraicType::U8), ("chunk_index", AlgebraicType::U8)],
+            &[0.into(), 1.into()],
+            &[0.into()],
+            StAccess::Public,
+        )?;
+        let overlap = product![42u8, 6u8];
+        let other = product![43u8, 6u8];
+        let outside = product![44u8, 7u8];
+        commit_tx(
+            &db,
+            &subs,
+            [],
+            [(table, overlap.clone()), (table, other.clone()), (table, outside)],
+        )?;
+
+        let client = client_id_from_u8(7);
+        let auth = AuthCtx::new(db.owner_identity(), client.identity);
+        let (sender, mut rx) = client_connection(client, &db);
+        let sql = "SELECT * FROM location_state WHERE (entity_id = 42 AND chunk_index > 5) OR chunk_index = 6";
+        let metrics = subscribe_multi(&subs, auth, &[sql], sender, &mut 0).await?;
+        assert_eq!(metrics.index_seeks, 2);
+        let Some(OutboundMessage::V1(SerializableMessage::Subscription(SubscriptionMessage {
+            result:
+                SubscriptionResult::SubscribeMulti(SubscriptionData {
+                    data: ws_v1::FormatSwitch::Bsatn(update),
+                }),
+            ..
+        }))) = rx.recv().await
+        else {
+            panic!("missing subscribed rows")
+        };
+        let [table_update] = update.tables.as_slice() else {
+            panic!("expected one table")
+        };
+        let [ws_v1::CompressableQueryUpdate::Uncompressed(rows)] = table_update.updates.as_slice() else {
+            panic!("expected one uncompressed update");
+        };
+        let schema = ProductType::from([AlgebraicType::U8, AlgebraicType::U8]);
+        let mut counts = HashMap::new();
+        update_row_counts(&mut counts, &schema, &rows.inserts, &rows.deletes);
+        assert_eq!(counts, [(overlap.clone(), 1), (other.clone(), 1)].into_iter().collect());
+
+        // Entity 42 still matches via its own index alone. Entity 43 no longer matches either arm.
+        let moved = product![42u8, 7u8];
+        commit_tx(
+            &db,
+            &subs,
+            [(table, overlap.clone()), (table, other.clone())],
+            [(table, moved.clone()), (table, product![43u8, 5u8])],
+        )?;
+        assert_tx_update_for_table(rx.recv(), table, &schema, [moved.clone()], [overlap, other]).await;
+        commit_tx(&db, &subs, [(table, moved.clone())], [(table, product![42u8, 5u8])])?;
+        assert_tx_update_for_table(rx.recv(), table, &schema, [], [moved]).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compound_or_keeps_key_value_pairs_on_subscribe_and_update() -> anyhow::Result<()> {
         let db = relational_db()?;
         let client = client_id_from_u8(1);

@@ -4213,6 +4213,66 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn one_off_mixed_index_or_residuals_and_limits() -> anyhow::Result<()> {
+        use crate::db::relational_db::tests_utils::with_read_only;
+        use crate::sql::execute::tests::run_for_testing;
+        use crate::subscription::row_list_builder_pool::BsatnRowListBuilderPool;
+        let TestDB { db, .. } = TestDB::in_memory()?;
+        let table = db.create_table_for_test(
+            "t",
+            &[("id", AlgebraicType::U8), ("k", AlgebraicType::U8)],
+            &[0.into(), 1.into()],
+        )?;
+        with_auto_commit(&db, |tx| -> anyhow::Result<()> {
+            for (id, k) in [(42u8, 4u8), (43, 6), (44, 6), (45, 7)] {
+                insert(&db, tx, table, &product![id, k])?;
+            }
+            Ok(())
+        })?;
+        let auth = AuthCtx::new(db.owner_identity(), Identity::from_claims("issuer", "client"));
+        let pool = BsatnRowListBuilderPool::new();
+        let query = |sql, scan_limit| {
+            with_read_only(&db, |tx| {
+                ModuleHost::execute_one_off_query::<ws_v1::BsatnFormat, _>(
+                    &db,
+                    tx,
+                    &auth,
+                    sql,
+                    scan_limit,
+                    &pool,
+                    |_, rows| rows,
+                )
+            })
+        };
+        let sql = "select * from t where (id = 42 and k > 5) or k = 6";
+        for (sql, count) in [
+            (sql, 2),
+            ("select * from t where (id = 43 and k > 6) or k = 6", 2),
+            ("select * from t where (id = 45 and k > 5) or k = 6", 3),
+            ("select * from t where id = 45 or k = 6", 3),
+        ] {
+            let (rows, metrics) = query(sql, None)?;
+            assert_eq!(rows.len(), count);
+            assert_eq!(metrics.index_seeks, 2);
+        }
+        // A failed branch predicate and duplicate hits must not consume LIMIT slots.
+        assert_eq!(run_for_testing(&db, &format!("{sql} limit 2"))?.len(), 2);
+        assert_eq!(
+            run_for_testing(&db, "select * from t where id = 43 or k = 6 limit 2")?.len(),
+            2
+        );
+        // One ID hit + one residual check + two chunk hits.
+        assert!(query(sql, Some(3)).unwrap_err().is::<super::ScanLimitExceeded>());
+        query(sql, Some(4))?;
+        run_for_testing(&db, "SET row_limit = 3")?;
+        assert!(query(sql, None)
+            .unwrap_err()
+            .to_string()
+            .contains("Estimated cardinality (4 rows)"));
+        Ok(())
+    }
+
     /// The mirror's scan cap answers the client with an error and reports the
     /// refusal as such, without running the query; a query under the cap runs.
     #[test]

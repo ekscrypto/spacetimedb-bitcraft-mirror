@@ -711,6 +711,13 @@ fn first_index_point<'a, Tx: Datastore + DeltaStore>(
 }
 
 impl PipelinedIxScan {
+    pub fn index_ids(&self) -> impl Iterator<Item = IndexId> + '_ {
+        match &self.probe {
+            IndexProbe::Union(branches) => Either::Left(branches.iter().map(|branch| branch.index_id)),
+            _ => Either::Right(std::iter::once(self.index_id)),
+        }
+    }
+
     /// Does this operation contain an empty delta scan?
     pub fn is_empty(&self, tx: &impl DeltaStore) -> bool {
         self.source.is_empty(tx, self.table_id)
@@ -746,6 +753,41 @@ impl PipelinedIxScan {
                     }
                     let n = seek(EvaluatedIndexProbe::Point(key), remaining)?;
                     remaining = remaining.map(|limit| limit - n as u64);
+                }
+            }
+            IndexProbe::Union(branches) => {
+                debug_assert!(matches!(self.source, IndexSource::Base));
+                let mut seen = HashSet::new();
+                let mut remaining = self.limit.unwrap_or(u64::MAX);
+                for (i, branch) in branches.iter().enumerate() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    metrics.index_seeks += 1;
+                    for row in tx.index_scan_point(self.table_id, branch.index_id, &branch.key)? {
+                        metrics.rows_scanned += 1;
+                        if let Some(filter) = &branch.filter {
+                            metrics.rows_scanned += 1;
+                            if !filter.eval_bool_with_params(&row, params, &mut metrics.bytes_scanned) {
+                                continue;
+                            }
+                        }
+                        // Remember only qualifying rows. A row rejected by one
+                        // branch may still qualify through a different index.
+                        let ptr = row.pointer();
+                        let duplicate = if i + 1 == branches.len() {
+                            seen.contains(&ptr)
+                        } else {
+                            !seen.insert(ptr)
+                        };
+                        if !duplicate {
+                            f(Tuple::Row(Row::Ptr(row)))?;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             IndexProbe::Range(lower, upper) => {

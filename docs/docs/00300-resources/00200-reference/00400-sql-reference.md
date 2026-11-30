@@ -150,6 +150,12 @@ SELECT * FROM Inventory WHERE price > {X}
 SELECT * FROM Inventory WHERE price > {X} AND amount < {Y}
 ```
 
+An `OR` can use different indexes when each branch has a literal equality
+on a separately indexed column. For example, with indexes on `entity_id` and
+`chunk_index`, `(entity_id = 42 AND chunk_index > 5) OR chunk_index = 6`
+looks up entity 42, checks its chunk, and looks up chunk 6. A row matching both
+branches is returned once.
+
 ## Query and DML (Data Manipulation Language)
 
 ### Statements

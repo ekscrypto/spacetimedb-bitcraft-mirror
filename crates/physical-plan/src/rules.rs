@@ -609,7 +609,14 @@ impl RewriteRule for IxScanFromPredicates {
             if delta.is_some() {
                 None
             } else {
-                bounded_u64_window(schema, *label, &exprs)
+                bounded_u64_window(schema, *label, &exprs).or_else(|| {
+                    exprs.iter().enumerate().find_map(|(pos, expr)| match expr {
+                        PhysicalExpr::LogOp(LogOp::Or, branches) => {
+                            compound_or::select_mixed(schema, *label, branches, pos)
+                        }
+                        _ => None,
+                    })
+                })
             }
         })
     }

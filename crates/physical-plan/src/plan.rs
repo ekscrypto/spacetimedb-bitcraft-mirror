@@ -1260,7 +1260,7 @@ pub struct IxScan {
     pub limit: Option<u64>,
     /// Is this an index scan over a delta table?
     pub delta: Option<Delta>,
-    /// The index id
+    /// The index id (the first branch's index for a union).
     pub index_id: IndexId,
     /// The expression used to probe the index.
     pub probe: IndexProbe,
@@ -1272,8 +1272,18 @@ pub enum IndexProbe {
     Point(PhysicalExpr),
     /// Distinct literal keys of a single-column index, sorted at plan time.
     Points(Box<[AlgebraicValue]>),
+    /// Union of base-table point lookups. Each branch owns its index and
+    /// optional remaining predicate; a row can qualify through several branches.
+    Union(Box<[IndexBranch]>),
     /// A bounded scan of an ordered index. Hash indexes cannot seek ranges.
     Range(Bound<PhysicalExpr>, Bound<PhysicalExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexBranch {
+    pub index_id: IndexId,
+    pub key: AlgebraicValue,
+    pub filter: Option<PhysicalExpr>,
 }
 
 /// A join of two relations on a single equality condition.
@@ -1349,6 +1359,11 @@ impl IndexProbe {
         match self {
             Self::Point(expr) => expr.visit(f),
             Self::Points(_) => {}
+            Self::Union(branches) => {
+                for expr in branches.iter().filter_map(|branch| branch.filter.as_ref()) {
+                    expr.visit(f);
+                }
+            }
             Self::Range(lower, upper) => {
                 match lower {
                     Bound::Included(expr) | Bound::Excluded(expr) => expr.visit(f),
@@ -1366,6 +1381,11 @@ impl IndexProbe {
         match self {
             Self::Point(expr) => expr.visit_mut(f),
             Self::Points(_) => {}
+            Self::Union(branches) => {
+                for expr in branches.iter_mut().filter_map(|branch| branch.filter.as_mut()) {
+                    expr.visit_mut(f);
+                }
+            }
             Self::Range(lower, upper) => {
                 match lower {
                     Bound::Included(expr) | Bound::Excluded(expr) => expr.visit_mut(f),

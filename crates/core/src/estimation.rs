@@ -35,6 +35,22 @@ pub fn check_row_limit<Query>(
 /// Use cardinality estimates to predict the total number of rows scanned by a query.
 pub fn estimate_rows_scanned(tx: &Tx, plan: &PhysicalPlan) -> u64 {
     match plan {
+        PhysicalPlan::IxScan(
+            IxScan {
+                schema,
+                probe: IndexProbe::Union(branches),
+                ..
+            },
+            _,
+        ) => branches.iter().fold(0u64, |cost, branch| {
+            let rows = branch_rows(tx, schema.table_id, branch);
+            let visits = if branch.filter.is_some() {
+                rows.saturating_mul(2)
+            } else {
+                rows
+            };
+            cost.saturating_add(visits)
+        }),
         PhysicalPlan::TableScan(..) | PhysicalPlan::IxScan(..) => row_estimate(tx, plan),
         PhysicalPlan::Filter(input, _) => estimate_rows_scanned(tx, input).saturating_add(row_estimate(tx, input)),
         PhysicalPlan::NLJoin(lhs, rhs) => estimate_rows_scanned(tx, lhs)
@@ -63,6 +79,11 @@ pub fn estimate_rows_scanned(tx: &Tx, plan: &PhysicalPlan) -> u64 {
             .saturating_add(estimate_rows_scanned(tx, rhs))
             .saturating_add(row_estimate(tx, lhs).saturating_mul(row_estimate(tx, rhs))),
     }
+}
+
+fn branch_rows(tx: &Tx, table: TableId, branch: &spacetimedb_physical_plan::plan::IndexBranch) -> u64 {
+    tx.index_key_row_count(table, branch.index_id, &branch.key)
+        .unwrap_or_else(|| tx.table_row_count(table).unwrap_or_default())
 }
 
 /// Estimate the cardinality of a physical plan.
@@ -118,6 +139,19 @@ pub fn row_estimate(tx: &Tx, plan: &PhysicalPlan) -> u64 {
                 .saturating_mul(keys.len() as u64)
                 .min(tx.table_row_count(ix.schema.table_id).unwrap_or_default())
         }
+        PhysicalPlan::IxScan(
+            IxScan {
+                schema,
+                probe: IndexProbe::Union(branches),
+                ..
+            },
+            _,
+        ) => branches
+            .iter()
+            .fold(0u64, |rows, branch| {
+                rows.saturating_add(branch_rows(tx, schema.table_id, branch))
+            })
+            .min(tx.table_row_count(schema.table_id).unwrap_or_default()),
         PhysicalPlan::IxScan(IxScan { schema, .. }, _) => tx.table_row_count(schema.table_id).unwrap_or_default(),
         PhysicalPlan::Filter(input, _) => row_estimate(tx, input),
         PhysicalPlan::NLJoin(lhs, rhs) => row_estimate(tx, lhs).saturating_mul(row_estimate(tx, rhs)),
